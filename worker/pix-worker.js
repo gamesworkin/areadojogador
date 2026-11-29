@@ -36,16 +36,32 @@ export default {
         return json({ txid: c.txid, status: c.status, valor: c.valor }, 200, cors);
       }
 
-      if (/^\/api\/pix\/webhook(\/pix)?$/.test(url.pathname) && request.method === "POST") {
-        const token = url.searchParams.get("token") || request.headers.get("X-Webhook-Token");
-        if (!env.WEBHOOK_TOKEN || !seguroIgual(token || "", env.WEBHOOK_TOKEN)) {
+      // Webhook do banco. Aceita o token de 3 jeitos, porque bancos como a Efí ACRESCENTAM "/pix"
+      // no fim da URL cadastrada — o que quebrava o token da query (?token=XYZ virava ?token=XYZ/pix).
+      //   /api/pix/webhook/SEU_TOKEN            (recomendado: cadastre assim no banco)
+      //   /api/pix/webhook/SEU_TOKEN/pix
+      //   /api/pix/webhook?token=SEU_TOKEN      (e ?token=SEU_TOKEN/pix)
+      //   header X-Webhook-Token
+      const mHook = url.pathname.match(/^\/api\/pix\/webhook(?:\/([^\/]+?))?(?:\/pix)?\/?$/);
+      if (mHook && request.method === "POST") {
+        let token = request.headers.get("X-Webhook-Token")
+          || (mHook[1] && mHook[1] !== "pix" ? decodeURIComponent(mHook[1]) : "")
+          || url.searchParams.get("token") || "";
+        token = token.replace(/\/pix\/?$/, "").trim();
+        if (!env.WEBHOOK_TOKEN || !seguroIgual(token, env.WEBHOOK_TOKEN)) {
+          console.log("webhook recusado: token invalido", url.pathname);
           return json({ erro: "nao_autorizado" }, 401, cors);
         }
         const corpo = await request.json().catch(() => ({}));
-        // Padrão Banco Central (Efí, Inter, Sicoob, Sicredi, Itaú...): { pix: [{ txid, valor, endToEndId, pagador }] }
-        const lista = Array.isArray(corpo.pix) ? corpo.pix : (corpo.txid ? [corpo] : []);
+        console.log("webhook recebido:", JSON.stringify(corpo));
+        // Padrão Banco Central (Efí, Inter, Sicoob, Sicredi, Itaú...): { pix: [{ txid, valor, endToEndId, chave }] }
+        const lista = Array.isArray(corpo.pix) ? corpo.pix : (corpo.txid || corpo.endToEndId ? [corpo] : []);
         const resultados = [];
-        for (const p of lista) resultados.push(await confirmarPagamento(env, p.txid, p.valor, p.endToEndId || "", "webhook"));
+        for (const p of lista) {
+          const r = await confirmarPagamento(env, p.txid, p.valor, p.endToEndId || p.endtoendid || "", "webhook", p.chave);
+          console.log("resultado:", JSON.stringify(r));
+          resultados.push(r);
+        }
         return json({ recebido: lista.length, resultados }, 200, cors);
       }
 
@@ -65,10 +81,18 @@ export default {
   },
 };
 
-async function confirmarPagamento(env, txid, valorPago, e2e, origem) {
-  if (!txid || !/^[A-Za-z0-9]{1,35}$/.test(txid)) return { txid, ok: false, motivo: "txid_invalido" };
-  const c = await fb(env, `cobrancas_pix/${txid}`);
-  if (!c) return { txid, ok: false, motivo: "cobranca_nao_encontrada" };
+async function confirmarPagamento(env, txid, valorPago, e2e, origem, chaveRecebida) {
+  txid = String(txid || "").trim();
+  let c = /^[A-Za-z0-9]{1,35}$/.test(txid) ? await fb(env, `cobrancas_pix/${txid}`) : null;
+  // Pix estático: muitos bancos não devolvem o txid (vem vazio ou "***"). Nesse caso procura
+  // a única cobrança pendente, não expirada, com o mesmo valor (e mesma chave, se vier).
+  if (!c) {
+    c = await acharCobrancaPendente(env, valorPago, chaveRecebida);
+    if (!c) return { txid, ok: false, motivo: "cobranca_nao_encontrada" };
+    if (c.ambigua) return { txid, ok: false, motivo: "mais_de_uma_cobranca_com_mesmo_valor" };
+    txid = c.txid;
+  }
+  if (!c.uid || !c.card_id) return { txid, ok: false, motivo: "cobranca_sem_uid_ou_card" };
   if (c.status === "pago") return { txid, ok: true, motivo: "ja_estava_pago" };
   if (Number(valorPago).toFixed(2) !== Number(c.valor).toFixed(2)) {
     await fb(env, `cobrancas_pix/${txid}/divergencia`, "PUT", { valor_recebido: String(valorPago), em: Date.now() });
@@ -92,9 +116,25 @@ async function confirmarPagamento(env, txid, valorPago, e2e, origem) {
   return { txid, ok: true, motivo: "liberado" };
 }
 
-async function fb(env, caminho, metodo = "GET", corpo) {
-  const base = String(env.FIREBASE_DB_URL || "").replace(/\/$/, "");
-  const r = await fetch(`${base}/${caminho}.json?auth=${encodeURIComponent(env.FIREBASE_DB_SECRET)}`, {
+async function acharCobrancaPendente(env, valorPago, chave) {
+  const valor = Number(valorPago);
+  if (!(valor > 0)) return null;
+  const pendentes = await fb(env, "cobrancas_pix", "GET", undefined, { orderBy: '"status"', equalTo: '"pendente"' }) || {};
+  const agora = Date.now();
+  const achadas = Object.values(pendentes).filter(c =>
+    c && Number(c.valor).toFixed(2) === valor.toFixed(2) &&
+    (!c.expira_em || c.expira_em + 24 * 3600000 > agora) &&
+    (!chave || !c.chave || String(c.chave).toLowerCase() === String(chave).toLowerCase()));
+  if (achadas.length === 0) return null;
+  if (achadas.length > 1) return { ambigua: true };
+  return achadas[0];
+}
+
+async function fb(env, caminho, metodo = "GET", corpo, extras) {
+  if (!env.FIREBASE_DB_URL || !env.FIREBASE_DB_SECRET) throw new Error("FIREBASE_DB_URL ou FIREBASE_DB_SECRET não configurados no worker");
+  const base = String(env.FIREBASE_DB_URL).replace(/\/$/, "");
+  const qs = new URLSearchParams({ auth: env.FIREBASE_DB_SECRET, ...(extras || {}) });
+  const r = await fetch(`${base}/${caminho}.json?${qs}`, {
     method: metodo,
     headers: { "Content-Type": "application/json" },
     body: corpo === undefined ? undefined : JSON.stringify(corpo),
