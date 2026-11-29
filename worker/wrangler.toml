@@ -1,0 +1,13 @@
+name = "areadojogador-pix"
+main = "pix-worker.js"
+compatibility_date = "2024-11-01"
+
+routes = [
+  { pattern = "areadojogador.workinstore.org/api/*", zone_name = "workinstore.org" },
+  { pattern = "workinstore.org/api/*", zone_name = "workinstore.org" }
+]
+
+[vars]
+FIREBASE_DB_URL = "https://pre-venda-4168c-default-rtdb.firebaseio.com"
+ALLOWED_ORIGIN = "https://areadojogador.workinstore.org,https://workinstore.org"
+# Segredos (NÃO coloque aqui): wrangler secret put FIREBASE_DB_SECRET / WEBHOOK_TOKEN / ADMIN_TOKEN
